@@ -9,6 +9,22 @@ Exposed ports are one of the most common entry points for attackers. PortSkanner
 
 ---
 
+## Download & Run (Windows)
+
+No Python needed:
+
+1. Click the green **Code** button at the top of this page, then **Download ZIP**.
+2. Extract the ZIP.
+3. Double-click **`PortSkanner.exe`**.
+
+> **"Windows protected your PC"?** The app isn't digitally signed, so Windows SmartScreen warns about it. Click **More info → Run anyway**.
+>
+> For the **Firewall** features, right-click `PortSkanner.exe` and choose **Run as administrator**.
+
+Want to run it from source instead? See [Installation](#installation) below.
+
+---
+
 ## Features
 
 - **Fast multithreaded scanning** with configurable thread count and timeout
