@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.exe
+*.db
+*.backup.py
+portskanner_settings.json
+portskanner_ui.json
+.claude/
+.agents/
+skills-lock.json
+build/
+dist/
+*.spec
