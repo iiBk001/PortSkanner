@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 *.exe
+!PortSkanner.exe
 *.db
 *.backup.py
 portskanner_settings.json
