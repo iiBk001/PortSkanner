@@ -31,7 +31,11 @@ Want to run it from source instead? See [Installation](#installation) below.
 - **Port profiles** (e.g. Common ports) or custom port lists and ranges
 - **Results table** with Host, Port, Service, Status, and Risk columns
 - **Filters** for Open, Filtered, and Closed ports
-- **Summary cards** for open, filtered, closed, high-risk ports, and exposed hosts
+- **Live summary** of open, high-risk, filtered, and closed ports, and exposed hosts
+- **Fix advice** for every high-risk port: how to close it or secure it
+- **Report** of the results, risks, and fixes, saved as HTML or PDF (PDF uses Microsoft Edge)
+- **Devices view** listing the devices on your network with name, IP address, maker, and MAC address; scan any of them with one click
+- **Device names and alerts**: name your devices and get told when a new one joins (checked every 5 minutes while the app is open)
 - **Listening view** to inspect ports listening on the local machine
 - **Firewall view** to block ports
 - **Scan history** and **CSV export**

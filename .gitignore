@@ -6,6 +6,8 @@ __pycache__/
 *.backup.py
 portskanner_settings.json
 portskanner_ui.json
+portskanner_devices.json
+portskanner_devices.json.tmp
 .claude/
 .agents/
 skills-lock.json

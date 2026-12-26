@@ -4,6 +4,7 @@ PortSkanner 3.0  -  exposed ports discovery (cyber ops UI)
 Tabs:
   Scan       - multithreaded TCP scan of one host or a whole range (192.168.1.0/24)
                with OPEN / FILTERED / CLOSED status, live stats and CSV export
+  Devices    - who else is on the same network: address, name and MAC
   Listening  - what listens on THIS PC, which program owns it, and whether it is
                exposed to the network (0.0.0.0) or localhost only
   Firewall   - block / unblock inbound TCP ports with Windows Firewall (needs admin)
@@ -15,18 +16,26 @@ Only scan networks you own or have permission to test.
 import csv
 import ctypes
 import datetime
+import gzip
+import html
+import http.client
 import ipaddress
 import json
 import itertools
 import os
+import pathlib
 import queue
 import re
+import shutil
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+import urllib.parse
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
@@ -44,6 +53,10 @@ RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)     # bundled files (icon) live here
 SCAN_DIR = os.path.join(APP_DIR, "scans")
 ICON_PATH = os.path.join(RES_DIR, "shield.ico")
 UI_SETTINGS_PATH = os.path.join(APP_DIR, "portskanner_ui.json")
+KNOWN_PATH = os.path.join(APP_DIR, "portskanner_devices.json")   # device names, private
+VENDOR_PATH = os.path.join(RES_DIR, "vendors.txt.gz")            # MAC prefix -> maker (IEEE)
+KEEP_MINUTES = 15            # keep listing a device this long after its last answer
+WATCH_MINUTES = 5            # how often to look for new devices in the background
 RULE_PREFIX = "PortSkanner Block"
 LEGACY_PREFIX = "PortChecker Block"   # rules made by older versions
 UI_SCALE = 1.0               # raise (e.g. 1.25) on high-DPI screens
@@ -116,7 +129,7 @@ def apply_palette(name):
 
 
 apply_palette("dark")
-VERSION = "3.1"
+VERSION = "3.3"
 
 # Ports that are risky to leave open, with a one-line reason for the details panel.
 RISK_NOTES = {
@@ -136,13 +149,79 @@ RISK_NOTES = {
     1883: "MQTT without TLS. IoT messages and commands travel in clear text.",
     5985: "WinRM remote management. Restrict it to admins on trusted hosts.",
     6379: "Redis often runs without a password - exposed instances get taken over.",
-    9200: "Elasticsearch has no login by default - data can be read or wiped.",
+    9200: "Older Elasticsearch versions have no login - data can be read or wiped.",
     11211: "Memcached has no authentication and is abused for DDoS amplification.",
     27017: "MongoDB. Exposed instances are routinely wiped and held for ransom.",
     34567: "Cheap DVR/NVR service with well-known default-password flaws.",
     37777: "Dahua DVR/camera service. A frequent target of IoT botnets.",
 }
 HIGH_RISK = set(RISK_NOTES)
+
+# How to close or secure each risky service. Shown in the details panel and the report.
+_DVR = ["Change the default password and install the latest firmware.",
+        "Turn off port forwarding and UPnP for it on the router.",
+        "Keep cameras and recorders on a guest or separate network."]
+RISK_FIXES = {
+    21: ["Turn off the FTP server if you do not use it.",
+         "Use SFTP (port 22) to transfer files instead.",
+         "If it must stay, allow only trusted IP addresses."],
+    23: ["Turn off Telnet in the device settings and use SSH instead.",
+         "Change the device's default password.",
+         "Install the latest firmware."],
+    135: ["Do not stop the RPC service itself: Windows needs it.",
+          "Block this port in the firewall if no other PC manages this one.",
+          "Never forward port 135 on the router."],
+    139: ["Turn off File and Printer Sharing if you do not share files.",
+          "Turn off NetBIOS: network adapter > IPv4 > Advanced > WINS.",
+          "Never forward port 139 on the router."],
+    161: ["Turn off SNMP if nothing monitors this device.",
+          "Replace the default 'public' community string.",
+          "Use SNMPv3, which has passwords and encryption."],
+    445: ["Turn off File and Printer Sharing if you do not share files.",
+          "Make sure SMB 1.0 is off in 'Turn Windows features on or off'.",
+          "Never forward port 445 on the router."],
+    554: ["Set a strong password on the camera.",
+          "Turn off RTSP in the camera settings if you do not use it.",
+          "Keep cameras on a guest or separate network."],
+    1433: ["Turn off TCP/IP in SQL Server Configuration Manager if only this PC uses it.",
+           "Otherwise allow only the servers that need it in the firewall.",
+           "Use strong passwords and turn off the 'sa' login."],
+    1521: ["Allow only the servers that need it in the firewall.",
+           "Limit clients with tcp.validnode_checking in sqlnet.ora.",
+           "Lock or change the default accounts."],
+    1883: ["Switch to MQTT over TLS (port 8883).",
+           "Require a login (Mosquitto: allow_anonymous false).",
+           "Keep the broker off the internet."],
+    3306: ["Set bind-address = 127.0.0.1 in the MySQL config if only this PC uses it.",
+           "Otherwise allow only the servers that need it in the firewall.",
+           "Use strong passwords and no remote root login."],
+    3389: ["Turn it off if unused: Settings > System > Remote Desktop.",
+           "If you need it, keep Network Level Authentication on and use a strong password.",
+           "Connect through a VPN; never forward port 3389 on the router."],
+    5432: ["Set listen_addresses = 'localhost' in postgresql.conf if only this PC uses it.",
+           "Otherwise limit who can connect in pg_hba.conf.",
+           "Use strong passwords."],
+    5900: ["Turn off the VNC server if you do not use it.",
+           "Set a strong password and keep it updated.",
+           "Connect through a VPN or SSH tunnel."],
+    5985: ["If unused, stop the 'Windows Remote Management' service and disable it.",
+           "Otherwise use the encrypted port 5986.",
+           "Allow only admin PCs in the firewall."],
+    6379: ["Set bind 127.0.0.1 and protected-mode yes in redis.conf.",
+           "Set a password with requirepass or ACL users.",
+           "Allow only the servers that need it in the firewall."],
+    9200: ["Set xpack.security.enabled: true to require a login.",
+           "Set network.host: 127.0.0.1 if only this PC uses it.",
+           "Update to a supported version."],
+    11211: ["Start it with -l 127.0.0.1 so only this PC can connect.",
+            "Turn off UDP with -U 0.",
+            "Never expose it to the internet."],
+    27017: ["Set bindIp: 127.0.0.1 in mongod.conf if only this PC uses it.",
+            "Set security.authorization: enabled and create users.",
+            "Allow only the servers that need it in the firewall."],
+    34567: _DVR,
+    37777: _DVR,
+}
 
 
 
@@ -263,6 +342,373 @@ def listening_ports():
     return rows
 
 
+# -------------------------------------------------------- network devices ---
+def _ip32(ip):
+    return struct.unpack("<I", socket.inet_aton(ip))[0]
+
+
+def local_network(ip):
+    """The IPv4 network this PC is on, or None when offline."""
+    if ip.startswith("127."):
+        return None
+    mask = "255.255.255.0"
+    if psutil:
+        for addrs in psutil.net_if_addrs().values():
+            for a in addrs:
+                if a.address == ip and a.netmask:
+                    mask = a.netmask
+    net = ipaddress.ip_network(f"{ip}/{mask}", strict=False)
+    if net.num_addresses > MAX_HOSTS:       # very large network: only look nearby
+        net = ipaddress.ip_network(f"{ip}/24", strict=False)
+    return net
+
+
+def default_gateway(ip):
+    """IP address of the router, or None."""
+    row = (ctypes.c_uint32 * 14)()          # MIB_IPFORWARDROW, next hop is field 3
+    try:
+        if ctypes.windll.iphlpapi.GetBestRoute(
+                ctypes.c_uint32(_ip32("8.8.8.8")), ctypes.c_uint32(_ip32(ip)), row) == 0:
+            return socket.inet_ntoa(struct.pack("<I", row[3]))
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
+def arp_lookup(ip, local_ip):
+    """MAC address of a device on the local network, or None if nothing answers.
+    ARP also finds devices that ignore ping, and needs no administrator rights."""
+    buf, size = (ctypes.c_ubyte * 8)(), ctypes.c_ulong(8)
+    rc = ctypes.windll.iphlpapi.SendARP(ctypes.c_uint32(_ip32(ip)), ctypes.c_uint32(_ip32(local_ip)),
+                                        buf, ctypes.byref(size))
+    mac = bytes(buf[:size.value])
+    return mac.hex(":").upper() if rc == 0 and len(mac) == 6 and any(mac) else None
+
+
+def is_private_mac(mac):
+    """True for a made-up (locally administered) address, as phones use for privacy."""
+    return bool(int(mac[:2], 16) & 2)
+
+
+def clean_name(text):
+    """Names come from other devices: keep them short, on one line and printable."""
+    return "".join(c for c in " ".join(text.split()) if c.isprintable())[:60]
+
+
+def _dns_name(data, pos):
+    """Read a DNS name at pos -> (name, position after it)."""
+    labels, end = [], None
+    for _ in range(64):                     # bounded, so a pointer loop cannot hang us
+        n = data[pos]
+        if n >= 0xC0:
+            end = end or pos + 2
+            pos = (n & 0x3F) << 8 | data[pos + 1]
+        elif n:
+            labels.append(data[pos + 1:pos + 1 + n].decode("utf-8", "replace"))
+            pos += n + 1
+        else:
+            return ".".join(labels), end or pos + 1
+    raise ValueError("bad DNS name")
+
+
+def mdns_name(ip, local_ip):
+    """Ask a device for its own .local name (Android, Apple, printers, smart TVs)."""
+    qname = b"".join(bytes([len(x)]) + x.encode()
+                     for x in [*reversed(ip.split(".")), "in-addr", "arpa"]) + b"\0"
+    query = struct.pack(">6H", 0, 0, 1, 0, 0, 0) + qname + struct.pack(">2H", 12, 0x8001)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.bind((local_ip, 0))
+            sock.settimeout(1.5)
+            sock.sendto(query, (ip, 5353))
+            data, sender = sock.recvfrom(4096)
+            if sender[0] != ip:
+                return ""
+            questions, answers = struct.unpack(">2H", data[4:8])
+            pos = 12
+            for _ in range(questions):
+                pos = _dns_name(data, pos)[1] + 4
+            for _ in range(answers):
+                pos = _dns_name(data, pos)[1]
+                kind, _cls, _ttl, size = struct.unpack(">2HIH", data[pos:pos + 10])
+                if kind == 12:              # PTR
+                    return clean_name(_dns_name(data, pos + 10)[0].removesuffix(".local"))
+                pos += 10 + size
+        except (OSError, ValueError, IndexError, struct.error):
+            pass
+    return ""
+
+
+def dns_name(ip):
+    try:
+        return clean_name(socket.gethostbyaddr(ip)[0].split(".")[0])
+    except (OSError, UnicodeError):
+        return ""
+
+
+def upnp_details(ip, url):
+    """Read the UPnP description a TV, speaker or router publishes -> (name, model)."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme != "http" or u.hostname != ip:      # only ever talk to that device
+            return "", ""
+        con = http.client.HTTPConnection(ip, u.port or 80, timeout=2)
+        try:
+            con.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""))
+            xml = con.getresponse().read(65536).decode("utf-8", "replace")
+        finally:
+            con.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        return "", ""
+
+    def tag(name):
+        m = re.search(rf"<{name}>([^<]*)</{name}>", xml)
+        return clean_name(html.unescape(m.group(1))) if m else ""
+
+    return tag("friendlyName"), tag("modelName")
+
+
+def upnp_search(local_ip, on_found):
+    """Ask UPnP devices to announce themselves; calls on_found(ip, name, model)."""
+    ask = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+           'MAN: "ssdp:discover"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n').encode()
+    urls = set()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.bind((local_ip, 0))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(local_ip))
+            for _ in range(2):
+                sock.sendto(ask, ("239.255.255.250", 1900))
+            end = time.monotonic() + 3.5
+            while (left := end - time.monotonic()) > 0:
+                sock.settimeout(left)
+                data, sender = sock.recvfrom(4096)
+                m = re.search(rb"(?im)^location:\s*(\S+)", data)
+                if m and len(urls) < 100:
+                    urls.add((sender[0], m.group(1).decode("latin-1")))
+        except OSError:                     # includes the timeout that ends the wait
+            pass
+    for ip, url in sorted(urls):
+        name, model = upnp_details(ip, url)
+        if name:
+            on_found(ip, name, model)
+
+
+def run_threads(func, items, limit):
+    """Call func(item) for every item on daemon threads and wait for all of them."""
+    todo = queue.SimpleQueue()
+    items = list(items)
+    for i in items:
+        todo.put(i)
+
+    def worker():
+        while True:
+            try:
+                item = todo.get_nowait()
+            except queue.Empty:
+                return
+            func(item)
+
+    threads = [threading.Thread(target=worker, daemon=True)
+               for _ in range(min(limit, len(items)))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+
+def find_devices(local_ip, net, emit):
+    """Blocking. Calls emit(ip, {field: value}) as details about each device arrive."""
+    upnp = threading.Thread(target=upnp_search, daemon=True, args=(
+        local_ip, lambda ip, name, model: emit(ip, {"upnp": name, "model": model})))
+    upnp.start()
+
+    found, naming = set(), []
+
+    def find_name(ip):
+        name = mdns_name(ip, local_ip)
+        if name:
+            emit(ip, {"mdns": name})
+            return
+        name = dns_name(ip)
+        if name:
+            emit(ip, {"dns": name})
+
+    def look(ip):
+        mac = arp_lookup(ip, local_ip)
+        if not mac:
+            return
+        found.add(ip)
+        emit(ip, {"mac": mac})
+        if ip == local_ip:
+            emit(ip, {"dns": socket.gethostname()})
+            return
+        t = threading.Thread(target=find_name, args=(ip,), daemon=True)
+        naming.append(t)
+        t.start()                           # names are slow; do not hold up the search
+
+    for _ in range(3):      # sleeping phones often miss a request, so ask the silent ones again
+        run_threads(look, [str(h) for h in net.hosts() if str(h) not in found], 256)
+    for t in naming:
+        t.join()
+    upnp.join()
+
+
+# ----------------------------------------------- known devices and vendors ---
+_vendors = None
+
+
+def vendor_name(mac):
+    """Maker of a network card, from the bundled IEEE list ('' if unknown or private)."""
+    global _vendors
+    if is_private_mac(mac):
+        return ""
+    if _vendors is None:
+        try:
+            with gzip.open(VENDOR_PATH, "rt", encoding="utf-8") as f:
+                _vendors = dict(line.rstrip("\n").split("\t", 1) for line in f)
+        except (OSError, EOFError, ValueError):
+            _vendors = {}
+    digits = mac.replace(":", "")
+    for size in (9, 7, 6):                  # small blocks are carved out of bigger ones
+        if digits[:size] in _vendors:
+            name = _vendors[digits[:size]]
+            short = re.sub(r"(?i)(,|\s)+(co|corp|corporation|inc|incorporated|ltd|limited|llc|"
+                           r"gmbh|intl|company|technology|technologies|electronics)\b.*$", "", name)
+            return clean_name(short or name)
+    return ""
+
+
+def load_known():
+    """{"names": {mac: name}, "networks": {router: {mac: {"first": when, "new": bool}}}}"""
+    known = {"names": {}, "networks": {}}
+    try:
+        with open(KNOWN_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        known["names"] = {str(k): str(v) for k, v in data["names"].items()}
+        known["networks"] = {str(net): {str(mac): dict(d) for mac, d in macs.items()}
+                             for net, macs in data["networks"].items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return known
+
+
+def save_known(known):
+    """Write to a temporary file first, so a crash cannot lose the saved names."""
+    tmp = KNOWN_PATH + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(known, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, KNOWN_PATH)
+        return True
+    except OSError:
+        return False
+
+
+# ------------------------------------------------------------------ report ---
+REPORT_CSS = """
+:root{color-scheme:light}*{box-sizing:border-box}
+body{margin:0;background:#F4F6F9;color:#0F172A;font:15px/1.55 "Segoe UI",system-ui,sans-serif}
+main{max-width:900px;margin:0 auto;padding:40px 28px}
+h1{margin:0;font-size:30px}h2{margin:36px 0 12px;font-size:19px}h3{margin:0;font-size:16px}
+.sub,.foot{color:#556171}.mono{font-family:"Cascadia Mono",Consolas,monospace}
+.stats{display:flex;gap:12px;flex-wrap:wrap;margin-top:24px}
+.stat{flex:1 1 120px;background:#fff;border:1px solid #DAE0E8;border-radius:10px;padding:12px 16px}
+.stat b{display:block;font-size:26px;line-height:1.2}.open b{color:#047857}.risk b{color:#BE123C}
+.filt b{color:#A15C07}
+.item{background:#fff;border:1px solid #DAE0E8;border-radius:10px;padding:16px 18px;margin-bottom:12px;
+break-inside:avoid}
+.item p{margin:6px 0}.item ol{margin:6px 0 0;padding-left:22px}
+.tag{display:inline-block;padding:1px 9px;border-radius:99px;background:#FFF1F3;color:#BE123C;
+border:1px solid #F5C2CB;font-size:12px;font-weight:600;margin-left:8px}
+table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #DAE0E8}
+th,td{text-align:left;padding:8px 12px;border-bottom:1px solid #DAE0E8}
+th{background:#F0F3F7;font-size:12px;color:#556171}tr{break-inside:avoid}.hi{color:#BE123C;font-weight:600}
+.note{background:#FFF7E6;border:1px solid #F1D59C;border-radius:10px;padding:10px 16px;margin-top:20px}
+.foot{margin-top:36px;font-size:13px;border-top:1px solid #DAE0E8;padding-top:14px}
+@page{size:A4;margin:14mm}
+@media print{body{background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+main{padding:0;max-width:none}}
+"""
+
+
+def build_report(scan, names):
+    """Self-contained HTML report. scan is App.last_scan; names maps an IP to a device name."""
+    esc = lambda v: html.escape(str(v))
+    counts = scan["counts"]
+    opened = [r for r in scan["rows"] if r[3] == "OPEN"]
+    risky = [r for r in opened if r[1] in HIGH_RISK]
+
+    def who(host):
+        name = names.get(host)
+        return f' <bdi>({esc(name)})</bdi>' if name else ""
+
+    out = [f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+           f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+           f'<title>PortSkanner report - {esc(scan["target"])}</title><style>{REPORT_CSS}</style>'
+           f'</head><body><main><h1>Network port report</h1><div class="sub">'
+           f'<span class="mono">{esc(scan["target"])}</span>{who(scan["target"])} &middot; '
+           f'{scan["started"]:%Y-%m-%d %H:%M} &middot; '
+           f'{esc(ports_label(scan["ports"], scan["nports"])) if scan["ports"] else "Open ports only"} &middot; '
+           f'{scan["elapsed"]:.1f} seconds</div><div class="stats">']
+    for cls, n, label in (("open", counts.get("OPEN", 0), "Open"), ("risk", len(risky), "High risk"),
+                          ("filt", counts.get("FILTERED", 0), "Filtered"),
+                          ("", counts.get("CLOSED", 0), "Closed")):
+        out.append(f'<div class="stat {cls}"><b>{n:,}</b>{label}</div>')
+    out.append("</div>")
+    if scan.get("stopped"):
+        out.append('<div class="note">This scan was stopped early, so the results are incomplete.</div>')
+    out.append("<h2>What to fix</h2>")
+    if not risky:
+        out.append('<div class="item">No open port is on the list of risky services.</div>')
+    for host, port, svc, _status in risky:
+        steps = "".join(f"<li>{esc(x)}</li>" for x in RISK_FIXES.get(port, ()))
+        out.append(f'<div class="item"><h3><span class="mono">{esc(host)}:{port}</span> {esc(svc)}'
+                   f'{who(host)}<span class="tag">High risk</span></h3>'
+                   f"<p>{esc(RISK_NOTES[port])}</p><ol>{steps}</ol></div>")
+    out.append("<h2>All open ports</h2>")
+    if opened:
+        out.append("<table><thead><tr><th>HOST</th><th>PORT</th><th>SERVICE</th><th>RISK</th></tr>"
+                   "</thead><tbody>")
+        for host, port, svc, _status in opened:
+            risk = '<td class="hi">High</td>' if port in HIGH_RISK else "<td>Not listed</td>"
+            out.append(f'<tr><td><span class="mono">{esc(host)}</span>{who(host)}</td>'
+                       f'<td class="mono">{port}</td><td>{esc(svc)}</td>{risk}</tr>')
+        out.append("</tbody></table>")
+    else:
+        out.append('<div class="item">No open ports were found.</div>')
+    out.append(f'<div class="foot">Made with PortSkanner {VERSION}. "High risk" comes from a built-in '
+               "list of services that are dangerous when exposed; it is not a vulnerability test. "
+               "A port that is not listed is not proven safe. Filtered means no answer, usually "
+               "because of a firewall.</div></main></body></html>")
+    return "".join(out)
+
+
+def html_to_pdf(page, path):
+    """Print an HTML string to a PDF with Microsoft Edge, which Windows includes."""
+    edge = next((e for e in (os.path.join(os.environ.get(v, ""), "Microsoft", "Edge", "Application",
+                                          "msedge.exe")
+                             for v in ("ProgramFiles(x86)", "ProgramFiles")) if os.path.isfile(e)), None)
+    if not edge:
+        raise OSError("Microsoft Edge was not found. Save the report as HTML instead.")
+    tmp = tempfile.mkdtemp(prefix="portskanner_")
+    try:
+        src, pdf = os.path.join(tmp, "report.html"), os.path.join(tmp, "report.pdf")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(page)
+        subprocess.run([edge, "--headless=new", "--disable-gpu", "--no-first-run",
+                        "--no-pdf-header-footer", f"--user-data-dir={os.path.join(tmp, 'profile')}",
+                        f"--print-to-pdf={pdf}", pathlib.Path(src).as_uri()],
+                       capture_output=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+        if not os.path.isfile(pdf):
+            raise OSError("Edge could not make the PDF. Save the report as HTML instead.")
+        shutil.copyfile(pdf, path)
+    except subprocess.TimeoutExpired:
+        raise OSError("Making the PDF took too long. Save the report as HTML instead.") from None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ------------------------------------------------------------- scan engine ---
 class ScanEngine:
     """GUI-free scanner. run() blocks; other threads may read the counters."""
@@ -367,7 +813,7 @@ class FieldError(ValueError):
 
 
 # --------------------------------------------------------------------- app ---
-PAGES = (("Scan", "⌕"), ("Listening", "◎"), ("Firewall", "▣"), ("History", "≡"))
+PAGES = (("Scan", "⌕"), ("Devices", "⊞"), ("Listening", "◎"), ("Firewall", "▣"), ("History", "≡"))
 STATUS_MARK = {"OPEN": "●  OPEN", "FILTERED": "◐  FILTERED", "CLOSED": "○  CLOSED"}
 
 
@@ -378,7 +824,7 @@ class App(ctk.CTk):
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         w, h = min(1280, sw - 40), min(900, sh - 100)
         self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2 - 30)}")
-        self.minsize(1060, 680)
+        self.minsize(1120, 680)
         self.configure(fg_color=BG)
         if os.path.exists(ICON_PATH):
             try:
@@ -392,7 +838,7 @@ class App(ctk.CTk):
         self.t0 = 0.0
         self.rows = []                   # (host, port, service, status)
         self.scan_meta = None            # (target text, ports tuple, started)
-        self.last_scan = None            # for CSV export
+        self.last_scan = None            # for the CSV export and the report
         self.previous = {}               # (target, ports) -> set of (host, port)
         self.filter = "All"
         self.row_n = 0
@@ -402,12 +848,20 @@ class App(ctk.CTk):
         self.listen_rows = []
         self.listen_loaded = self.rules_loaded = self.history_loaded = False
         self.history, self.hist_by_base = [], {}
+        self.devices = {}                # ip -> {mac, upnp, model, mdns, dns}
+        self.devices_loaded = self.finding = False
+        self.dev_next = {}               # same, filled by the search that is running
+        self.dev_ip = self.dev_net = self.dev_gateway = self.dev_key = self.dev_edit = None
+        self.known = load_known()
+        self.dev_error = ""
         self.admin = is_admin()
         self.motion = animations_enabled()
         self.local_ip = get_private_ip()
         self.pulse_on = False
         self.tile_counts = {}
-        self.theme = self.load_ui_settings().get("theme", "dark")
+        settings = self.load_ui_settings()
+        self.watch = settings.get("watch") is not False
+        self.theme = settings.get("theme", "dark")
         if self.theme not in THEMES:
             self.theme = "dark"
         apply_palette(self.theme)
@@ -427,6 +881,7 @@ class App(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.poll()
         self.auto_tick()
+        self.after(3000, self.watch_tick)
 
     # -------------------------------------------------------------- theme ---
     @staticmethod
@@ -440,7 +895,7 @@ class App(ctk.CTk):
 
     def save_ui_settings(self):
         data = self.load_ui_settings()
-        data["theme"] = self.theme
+        data.update(theme=self.theme, watch=self.watch)
         try:
             with open(UI_SETTINGS_PATH, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
@@ -452,6 +907,7 @@ class App(ctk.CTk):
             self.status_label.configure(text="Switch the theme after the scan finishes.",
                                         text_color=FILTER_C)
             return
+        self.end_rename(True)
         st = dict(ip=self.ip_entry.get(), threads=self.threads_entry.get(),
                   timeout=self.timeout_entry.get(), profile=self.profile.get(),
                   custom=self.custom_entry.get(), interval=self.interval_entry.get(),
@@ -468,6 +924,11 @@ class App(ctk.CTk):
         self.update_idletasks()
         apply_palette(self.theme)
         ctk.set_appearance_mode(self.theme)
+        # CTkTextbox leaves a repeating timer behind when destroyed; its callback name can be
+        # reused by a new widget, so cancel it (this app never uses after() with a lambda).
+        for timer in self.tk.splitlist(self.tk.call("after", "info")):
+            if "<lambda>" in str(self.tk.call("after", "info", timer)):
+                self.tk.call("after", "cancel", timer)
         for w in self.winfo_children():
             w.destroy()
         self.build_ui(st["page"])
@@ -491,12 +952,13 @@ class App(ctk.CTk):
         self.fw_out.delete("1.0", "end")
         self.fw_out.insert("end", st["fw_log"] + "\n")
         self.fw_out.configure(state="disabled")
-        self.update_cmd()
         self.render_rows()
         self.set_tiles(self.tile_counts)
         self.progress.set(st["progress"])
         state_color = {"COMPLETE": OPEN_C, "STOPPED": FILTER_C, "LOADED": ACCENT}.get(st["state"], MUTED)
         self.set_state(st["state"], state_color, st["status"], SOFT)
+        if self.devices_loaded:
+            self.render_devices()
         if self.listen_loaded:
             self.refresh_listening()
         if self.rules_loaded:
@@ -520,10 +982,10 @@ class App(ctk.CTk):
         self.content.pack(side="left", fill="both", expand=True)
         self.pages = {n: ctk.CTkFrame(self.content, fg_color=BG, corner_radius=0) for n, _ in PAGES}
         self.build_scan_page(self.pages["Scan"])
+        self.build_devices_page(self.pages["Devices"])
         self.build_listening_page(self.pages["Listening"])
         self.build_firewall_page(self.pages["Firewall"])
         self.build_history_page(self.pages["History"])
-        self.update_cmd()
         self.show_page(page)
 
     # ------------------------------------------------------------ styling ---
@@ -538,6 +1000,7 @@ class App(ctk.CTk):
         self.f_small, self.f_label = F(self.fam_ui, 14), F(self.fam_ui, 12, "bold")
         self.f_h1, self.f_h2 = F(self.fam_head, 28, "bold"), F(self.fam_head, 17, "bold")
         self.f_stat, self.f_logo = F(self.fam_head, 28, "bold"), F(self.fam_head, 19, "bold")
+        self.f_num = F(self.fam_head, 24, "bold")
         self.f_icon = F("Segoe UI Symbol", 17)
         self.f_mono, self.f_mono_s = F(self.fam_mono, 15), F(self.fam_mono, 14)
         self.f_mono_b, self.f_mono_l = F(self.fam_mono, 15, "bold"), F(self.fam_mono, 19, "bold")
@@ -762,7 +1225,7 @@ class App(ctk.CTk):
                               command=lambda n=name: self.show_page(n))
             b.pack(fill="x", padx=12, pady=2)
             self.nav[name] = b
-        ctk.CTkFrame(side, fg_color="transparent").pack(fill="both", expand=True)
+        ctk.CTkFrame(side, fg_color="transparent", height=1).pack(fill="both", expand=True)
 
         warn = ctk.CTkFrame(side, fg_color=CHIP, corner_radius=10, border_width=1,
                             border_color=BORDER)
@@ -784,6 +1247,7 @@ class App(ctk.CTk):
             self.text(keys, what, MUTED, self.f_small).grid(row=r, column=1, sticky="w", padx=10)
 
     def show_page(self, name):
+        self.end_rename(True)
         for p in self.pages.values():
             p.pack_forget()
         self.pages[name].pack(fill="both", expand=True, padx=28, pady=(22, 18))
@@ -793,7 +1257,9 @@ class App(ctk.CTk):
             b.configure(fg_color=NAV_SEL if on else "transparent",
                         hover_color=NAV_SEL if on else HOVER,
                         text_color=ACCENT_TEXT if on else MUTED)
-        if name == "Listening" and not self.listen_loaded:
+        if name == "Devices" and not self.devices_loaded:
+            self.refresh_devices()
+        elif name == "Listening" and not self.listen_loaded:
             self.refresh_listening()
         elif name == "Firewall" and not self.rules_loaded:
             self.refresh_rules()
@@ -805,13 +1271,17 @@ class App(ctk.CTk):
             self.start_scan()
         elif self.page == "Firewall":
             self.block_port()
+        elif self.page == "Devices":
+            self.refresh_devices()
         elif self.page == "Listening":
             self.refresh_listening()
         elif self.page == "History":
             self.load_selected()
 
     def refresh_current(self):
-        if self.page == "Listening":
+        if self.page == "Devices":
+            self.refresh_devices()
+        elif self.page == "Listening":
             self.refresh_listening()
         elif self.page == "Firewall":
             self.refresh_rules()
@@ -821,76 +1291,89 @@ class App(ctk.CTk):
     # ---------------------------------------------------------- scan page ---
     def build_scan_page(self, page):
         actions = self.page_header(page, "Scan", "Probe a host or a whole range for open TCP ports.")
+        self.button(actions, "Report", self.save_report, width=100).pack(side="right")
+        self.button(actions, "Export CSV", self.export_csv, width=120).pack(side="right", padx=10)
         self.button(actions, "Clear", self.clear_table, width=90).pack(side="right")
-        self.button(actions, "Export CSV", self.export_csv, width=120).pack(side="right", padx=(0, 10))
 
-        # ---- configuration card ----------------------------------------------
+        # ---- what to scan (first line), how to scan (second line) ---------------
         form = self.card(page)
         form.pack(fill="x", pady=(0, 14))
         grid = ctk.CTkFrame(form, fg_color="transparent")
-        grid.pack(fill="x", padx=18, pady=(16, 0))
-        grid.grid_columnconfigure(4, weight=1)
+        grid.pack(fill="x", padx=18, pady=(14, 0))
+        grid.grid_columnconfigure(2, weight=1)
 
-        def field(col, label, widget_factory, padx=(0, 14), sticky="w"):
-            self.caps(grid, label).grid(row=0, column=col, sticky="w", padx=padx, pady=(0, 6))
-            w = widget_factory()
-            w.grid(row=1, column=col, sticky=sticky, padx=padx)
+        def field(col, label, w, sticky="w"):
+            self.caps(grid, label).grid(row=0, column=col, sticky="w", pady=(0, 4))
+            w.grid(row=1, column=col, sticky=sticky, padx=(0, 14))
             return w
 
-        self.ip_entry = field(0, "TARGET", lambda: self.entry(grid, 230, self.local_ip,
-                                                              "192.168.1.0/24"))
-        self.threads_entry = field(1, "THREADS", lambda: self.entry(grid, 90, "200"))
-        self.timeout_entry = field(2, "TIMEOUT (S)", lambda: self.entry(grid, 90, "0.5"))
-        self.profile = field(3, "PORT PROFILE", lambda: ctk.CTkOptionMenu(
-            grid, values=list(PORT_PROFILES), command=self.on_mode, width=210, height=40,
+        self.ip_entry = field(0, "TARGET", self.entry(grid, 200, self.local_ip, "192.168.1.0/24"))
+        self.profile = field(1, "PORT PROFILE", ctk.CTkOptionMenu(
+            grid, values=list(PORT_PROFILES), command=self.on_mode, width=200, height=40,
             corner_radius=8, fg_color=MENU, button_color=MENU_BTN, button_hover_color=BORDER_HI,
             text_color=FG, dropdown_fg_color=PANEL, dropdown_hover_color=HOVER,
             dropdown_text_color=FG, font=self.f_ui_b, dropdown_font=self.f_ui,
             dynamic_resizing=False))
         self.profile.set("Common")
-        self.custom_entry = field(4, "PORTS", lambda: self.entry(
-            grid, 160, placeholder="80, 443, 8000-8100"), padx=0, sticky="ew")
-        self.on_mode("Common", focus=False)
-        for e in (self.ip_entry, self.threads_entry, self.timeout_entry, self.custom_entry):
-            e.bind("<KeyRelease>", self.update_cmd, add="+")
+        self.custom_entry = field(2, "PORTS", self.entry(grid, 120, placeholder="80, 443, 8000-8100"),
+                                  sticky="ew")
+        self.scan_btn = self.button(grid, "▶  Start scan", self.toggle_scan, "primary", 150)
+        self.scan_btn.grid(row=1, column=3)
 
-        row = ctk.CTkFrame(form, fg_color="transparent")
-        row.pack(fill="x", padx=18, pady=(14, 0))
+        self.form_error = self.text(form, "", RISK_C, self.f_small, anchor="w")
+
+        self.options = row = ctk.CTkFrame(form, fg_color="transparent")
+        row.pack(fill="x", padx=18, pady=(12, 14))
         self.other_var = tk.BooleanVar(value=False)
         self.auto_var = tk.BooleanVar(value=False)
         cb = dict(fg_color=ACCENT, hover_color=ACCENT_HOV, border_color=BORDER_HI,
                   border_width=2, corner_radius=5, checkbox_width=20, checkbox_height=20,
-                  text_color=SOFT, checkmark_color=ON_ACCENT, font=self.f_ui)
+                  text_color=SOFT, checkmark_color=ON_ACCENT, font=self.f_small)
+
+        def small_entry(value):
+            e = self.entry(row, 50, value)
+            e.configure(height=32)
+            return e
+
         ctk.CTkCheckBox(row, text="Show filtered / closed", variable=self.other_var, **cb
-                        ).pack(side="left", padx=(0, 24))
-        ctk.CTkCheckBox(row, text="Auto-scan every", variable=self.auto_var, **cb
+                        ).pack(side="left", padx=(0, 18))
+        ctk.CTkCheckBox(row, text="Repeat every", variable=self.auto_var, width=100, **cb
                         ).pack(side="left", padx=(0, 8))
-        self.interval_entry = self.entry(row, 56, "5")
-        self.interval_entry.configure(height=34)
+        self.interval_entry = small_entry("5")
         self.interval_entry.pack(side="left")
-        self.text(row, "min", MUTED, self.f_ui).pack(side="left", padx=8)
-        self.scan_btn = self.button(row, "▶  Start scan", self.start_scan, "primary", 150)
-        self.scan_btn.pack(side="right")
-        self.button(row, "■  Stop", self.stop_scan, "outline", 100).pack(side="right", padx=(0, 10))
+        self.text(row, "min", MUTED, self.f_small).pack(side="left", padx=(6, 0))
+        self.text(row, "sec", MUTED, self.f_small).pack(side="right", padx=(6, 0))
+        self.timeout_entry = small_entry("0.5")
+        self.timeout_entry.pack(side="right")
+        self.text(row, "Timeout", MUTED, self.f_small).pack(side="right", padx=(16, 8))
+        self.threads_entry = small_entry("200")
+        self.threads_entry.pack(side="right")
+        self.text(row, "Threads", MUTED, self.f_small).pack(side="right", padx=(0, 8))
 
-        self.form_error = self.text(form, "", RISK_C, self.f_small, anchor="w")
-        self.form_error.pack(fill="x", padx=18, pady=(6, 0))
+        self.on_mode("Common", focus=False)
+        for e in (self.ip_entry, self.threads_entry, self.timeout_entry, self.custom_entry):
+            e.bind("<KeyRelease>", self.clear_field_errors, add="+")
 
-        term = ctk.CTkFrame(form, fg_color=INPUT, corner_radius=8, border_width=1,
-                            border_color=BORDER)
-        term.pack(fill="x", padx=18, pady=(4, 16))
-        self.cmd_label = self.text(term, "", ACCENT_TEXT, self.f_mono, anchor="w")
-        self.cmd_label.pack(fill="x", padx=12, pady=7)
-
-        # ---- live stats --------------------------------------------------------
-        self.tiles = self.stat_tiles(page, [
-            ("OPEN", "OPEN", OPEN_C), ("FILTERED", "FILTERED", FILTER_C),
-            ("CLOSED", "CLOSED", MUTED), ("RISK", "HIGH RISK", RISK_C),
-            ("HOSTS", "HOSTS EXPOSED", ACCENT)])
-        self.progress = ctk.CTkProgressBar(page, progress_color=ACCENT, fg_color=PANEL_HEAD,
-                                           height=6, corner_radius=3)
+        # ---- live summary: one slim strip with the progress bar under it ---------
+        strip = self.card(page)
+        strip.pack(fill="x", pady=(0, 14))
+        nums = ctk.CTkFrame(strip, fg_color="transparent")
+        nums.pack(fill="x", padx=18, pady=(8, 4))
+        self.tiles = {}
+        for i, (key, label, color) in enumerate((
+                ("OPEN", "OPEN", OPEN_C), ("RISK", "HIGH RISK", RISK_C),
+                ("FILTERED", "FILTERED", FILTER_C), ("CLOSED", "CLOSED", MUTED),
+                ("HOSTS", "HOSTS", ACCENT))):
+            nums.grid_columnconfigure(i, weight=1, uniform="strip")
+            cell = ctk.CTkFrame(nums, fg_color="transparent")
+            cell.grid(row=0, column=i, sticky="w")
+            self.tiles[key] = self.text(cell, "0", color, self.f_num)
+            self.tiles[key].pack(side="left")
+            self.caps(cell, label).pack(side="left", padx=(8, 0), pady=(4, 0))
+        self.progress = ctk.CTkProgressBar(strip, progress_color=ACCENT, fg_color=PANEL_HEAD,
+                                           height=4, corner_radius=2)
         self.progress.set(0)
-        self.progress.pack(fill="x", pady=(0, 14))
+        self.progress.pack(fill="x", padx=18, pady=(0, 12))
 
         self.alert = ctk.CTkFrame(page, fg_color=RISK_BG, corner_radius=10, border_width=1,
                                   border_color=RISK_BORDER)
@@ -901,73 +1384,95 @@ class App(ctk.CTk):
         # ---- results + details ---------------------------------------------------
         self.results = ctk.CTkFrame(page, fg_color="transparent")
         self.results.pack(fill="both", expand=True)
+        self.build_details(self.results)     # packed first, so the table takes what is left
         card, bar, self.tree = self.table_card(
             self.results, "Results",
-            [("HOST", 170), ("PORT", 80), ("SERVICE", 140), ("STATUS", 130), ("RISK", 100)],
-            "No results yet. Set a target and press Start scan (Enter).")
+            [("HOST", 135), ("PORT", 64), ("SERVICE", 110), ("STATUS", 135), ("RISK", 90)],
+            "No results yet. Set a target and press Start scan.")
         card.pack(side="left", fill="both", expand=True)
         self.tree.tag_configure("OPEN", foreground=OPEN_C)
+        self.tree.tag_configure("RISKY", foreground=RISK_C)
         self.tree.tag_configure("FILTERED", foreground=FILTER_C)
         self.tree.tag_configure("CLOSED", foreground=MUTED)
         self.filter_seg = self.segmented(bar, ["All", "Open", "Filtered", "Closed"],
-                                         self.on_filter, 300)
-        self.filter_seg.set("All")
+                                         self.on_filter, 280)
+        self.filter_seg.set(self.filter)
         self.filter_seg.pack(side="right")
         self.count_label = self.text(bar, "0 rows", MUTED, self.f_mono_s)
         self.count_label.pack(side="left", padx=10)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
-        self.build_details(self.results)
 
     def build_details(self, parent):
-        d = self.card(parent, width=290)
+        d = self.card(parent, width=300)
         d.pack(side="right", fill="y", padx=(14, 0))
         d.pack_propagate(False)
-        self.text(d, "Details", FG, self.f_h2, anchor="w").pack(fill="x", padx=18, pady=(14, 8))
-        self.det_empty = self.text(d, "Select a row to see the service, status and risk notes.",
-                                   MUTED, self.f_ui, wraplength=240, justify="left", anchor="w")
+        self.text(d, "Details", FG, self.f_h2, anchor="w").pack(fill="x", padx=18, pady=(14, 6))
+        self.det_empty = self.text(d, "Select a row to see its risk and how to fix it.",
+                                   MUTED, self.f_ui, wraplength=250, justify="left", anchor="w")
         self.det_empty.pack(fill="x", padx=18)
-        self.det = ctk.CTkFrame(d, fg_color="transparent")
-        self.det_addr = self.text(self.det, "", FG, self.f_mono_l, anchor="w")
-        self.det_addr.pack(fill="x", pady=(0, 6))
-        grid = ctk.CTkFrame(self.det, fg_color="transparent")
-        grid.pack(fill="x")
-        self.det_vals = {}
-        for r, key in enumerate(("SERVICE", "STATUS", "RISK")):
-            self.caps(grid, key).grid(row=r, column=0, sticky="w", pady=4)
-            v = self.text(grid, "", FG, self.f_mono_s, anchor="w")
-            v.grid(row=r, column=1, sticky="w", padx=14, pady=4)
-            self.det_vals[key] = v
-        self.det_note = ctk.CTkLabel(self.det, text="", text_color=SOFT, font=self.f_small,
-                                     wraplength=226, justify="left", anchor="w", padx=10, pady=8,
-                                     fg_color=CHIP, corner_radius=8)
-        self.det_note.pack(fill="x", pady=(10, 10))
-        self.det_block = self.button(self.det, "Block port in firewall", self.block_selected,
+
+        # action stays pinned to the bottom; only the text above it scrolls
+        self.det_foot = ctk.CTkFrame(d, fg_color="transparent")
+        self.det_block = self.button(self.det_foot, "Block port in firewall", self.block_selected,
                                      "outline", 250)
         self.det_block.pack(fill="x")
-        self.text(self.det, "Rated from a built-in list of risky services - not a live test.",
-                  MUTED, self.f_label, wraplength=240, justify="left", anchor="w"
-                  ).pack(fill="x", pady=(8, 0))
+        self.det = ctk.CTkScrollableFrame(d, fg_color=PANEL, corner_radius=0,
+                                          scrollbar_fg_color=PANEL, scrollbar_button_color=BORDER_HI,
+                                          scrollbar_button_hover_color=MUTED)
+        self.det_addr = self.text(self.det, "", FG, self.f_mono_l, anchor="w")
+        self.det_addr.pack(fill="x")
+        self.det_name = self.text(self.det, "", ACCENT_TEXT, self.f_ui, anchor="w")
+        grid = ctk.CTkFrame(self.det, fg_color="transparent")
+        grid.pack(fill="x", pady=(4, 0))
+        self.det_vals = {}
+        for r, key in enumerate(("SERVICE", "STATUS", "RISK")):
+            self.caps(grid, key).grid(row=r, column=0, sticky="w", pady=1)
+            v = self.text(grid, "", FG, self.f_mono_s, anchor="w")
+            v.grid(row=r, column=1, sticky="w", padx=14, pady=1)
+            self.det_vals[key] = v
+        wrap = dict(wraplength=248, justify="left", anchor="w")
+        self.det_note = self.text(self.det, "", SOFT, self.f_small, **wrap)
+        self.det_note.pack(fill="x", pady=(8, 0))
+        self.det_fix_head = self.caps(self.det, "HOW TO FIX IT")
+        self.det_fix = self.text(self.det, "", FG, self.f_small, **wrap)
+        self.det_other = self.text(self.det, "This port is on another device, so fix it there. The "
+                                             "Firewall page only protects this PC.",
+                                   MUTED, self.f_small, **wrap)
         self.selected_port = None
 
     def on_select(self, _e=None):
         sel = self.tree.selection()
         if not sel:
             self.det.pack_forget()
+            self.det_foot.pack_forget()
             self.det_empty.pack(fill="x", padx=18)
             return
         host, port, svc, status_txt, _risk = self.tree.item(sel[0], "values")
         port, status = int(port), status_txt.split()[-1]
         self.selected_port = port
         self.det_empty.pack_forget()
-        self.det.pack(fill="x", padx=18)
+        # a firewall rule here can only protect this PC, not the device that was scanned
+        mine = host in (self.local_ip, self.dev_ip) or host.startswith("127.")
+        self.det.pack_forget()              # the button must be packed first to keep its space
+        self.det_foot.pack_forget()
+        if mine:
+            self.det_foot.pack(side="bottom", fill="x", padx=18, pady=(8, 16))
+        self.det.pack(fill="both", expand=True, padx=(12, 6))
         self.det_addr.configure(text=f"{host}:{port}")
+        name = self.device_name(host)
+        self.det_name.configure(text=name)
+        if name:
+            self.det_name.pack(fill="x", after=self.det_addr)
+        else:
+            self.det_name.pack_forget()
         self.det_vals["SERVICE"].configure(text=svc)
         self.det_vals["STATUS"].configure(
             text=STATUS_MARK[status],
             text_color={"OPEN": OPEN_C, "FILTERED": FILTER_C}.get(status, MUTED))
         risky = port in HIGH_RISK
         self.det_vals["RISK"].configure(
-            text=("▲  High" if status == "OPEN" else "△  High if opened") if risky else "—  Low",
+            text=("▲  High" if status == "OPEN" else "△  High if opened") if risky
+            else "—  Not on the risk list",
             text_color=(RISK_C if status == "OPEN" else FILTER_C) if risky else MUTED)
         note = RISK_NOTES.get(port)
         if not note:
@@ -976,6 +1481,18 @@ class App(ctk.CTk):
                     "Not reachable right now." if status == "CLOSED" else
                     "No answer - a firewall is probably dropping the traffic.")
         self.det_note.configure(text=note)
+        if risky:
+            self.det_fix.configure(
+                text="\n".join(f"{i}. {step}" for i, step in enumerate(RISK_FIXES[port], 1)))
+            self.det_fix_head.pack(fill="x", pady=(10, 2))
+            self.det_fix.pack(fill="x")
+        else:
+            self.det_fix_head.pack_forget()
+            self.det_fix.pack_forget()
+        self.det_other.pack_forget()
+        if not mine:
+            self.det_other.pack(fill="x", pady=(10, 0))
+        self.det._parent_canvas.yview_moveto(0)
 
     def block_selected(self):
         if self.selected_port is None:
@@ -1000,31 +1517,20 @@ class App(ctk.CTk):
         if custom and focus:
             self.custom_entry.focus_set()
             self.custom_entry.select_range(0, "end")
-        label = getattr(self, "cmd_label", None)
-        if label is not None and label.winfo_exists():
-            self.update_cmd()
-
-    def update_cmd(self, *_):
         self.clear_field_errors()
-        prof = self.profile.get()
-        ports = ("1-65535" if prof.startswith("All") else
-                 self.custom_entry.get().strip().replace(" ", "") or "?" if prof == "Custom"
-                 else prof.lower().replace(" / ", "-").replace(" ", "-"))
-        self.cmd_label.configure(
-            text=f"$ portskanner --target {self.ip_entry.get().strip() or '?'} "
-                 f"--ports {ports} --threads {self.threads_entry.get().strip() or '?'} "
-                 f"--timeout {self.timeout_entry.get().strip() or '?'}")
 
     def field_error(self, widget, msg):
         widget._invalid = True
         self.set_border(widget, True)
         self.form_error.configure(text=f"▲  {msg}")
+        self.form_error.pack(fill="x", padx=18, pady=(8, 0), before=self.options)
         widget.focus_set()
 
-    def clear_field_errors(self):
+    def clear_field_errors(self, _e=None):
         if not self.form_error.cget("text"):
             return
         self.form_error.configure(text="")
+        self.form_error.pack_forget()
         for e in (self.ip_entry, self.threads_entry, self.timeout_entry, self.custom_entry):
             if e._invalid:
                 e._invalid = False
@@ -1042,7 +1548,7 @@ class App(ctk.CTk):
     def insert_row(self, r):
         if self.filter != "All" and r[3] != self.filter.upper():
             return
-        self.tree_insert(self.tree, self.row_values(r), (r[3],), self.row_n)
+        self.tree_insert(self.tree, self.row_values(r), ("RISKY" if r[3] == "OPEN" and r[1] in HIGH_RISK else r[3],), self.row_n)
         self.row_n += 1
         if self.row_n == 1:
             self.sync_empty(self.tree)
@@ -1140,7 +1646,8 @@ class App(ctk.CTk):
         self.scan_meta = (self.ip_entry.get().strip(), tuple(ports), datetime.datetime.now())
         self.scanning = True
         self.t0 = time.monotonic()
-        self.scan_btn.configure(state="disabled", text="Scanning…")
+        self.scan_btn.configure(text="■  Stop", fg_color=DANGER, hover_color=DANGER_HOV,
+                                text_color=ON_DANGER)
         self.set_state("SCANNING", ACCENT,
                        f"{'Auto-scan: ' if auto else ''}Scanning {len(targets)} host(s) "
                        f"across {len(ports):,} port(s)…")
@@ -1158,12 +1665,20 @@ class App(ctk.CTk):
             self.dot.itemconfigure(self.dot_id, fill=ACCENT if self.pulse_on else PULSE_DIM)
         self.after(500, self.pulse)
 
+    def toggle_scan(self):
+        if self.scanning:
+            self.stop_scan()
+        else:
+            self.start_scan()
+
     def stop_scan(self):
         if self.engine and self.scanning:
             self.engine.stop.set()
+            self.scan_btn.configure(state="disabled", text="Stopping…")
             self.set_state("STOPPING", FILTER_C, "Stopping - waiting for open probes to finish…")
 
     def poll(self):
+        devices_changed = False
         try:
             while True:
                 msg = self.q.get_nowait()
@@ -1173,8 +1688,18 @@ class App(ctk.CTk):
                     self.finish_scan()
                 elif msg[0] == "rules":
                     self.show_rules(msg[1])
+                elif msg[0] == "device":
+                    self.dev_next.setdefault(msg[1], {}).update(msg[2])
+                    devices_changed = True
+                elif msg[0] == "devices_done":
+                    self.finish_devices(*msg[1:])
+                    devices_changed = True
+                elif msg[0] == "report":
+                    self.finish_report(*msg[1:])
         except queue.Empty:
             pass
+        if devices_changed:
+            self.render_devices()
         if self.scanning and self.engine:
             e = self.engine
             frac = e.done / e.total if e.total else 1
@@ -1210,7 +1735,8 @@ class App(ctk.CTk):
         elapsed = time.monotonic() - self.t0
         stopped = e.stop.is_set()
         self.scanning = False
-        self.scan_btn.configure(state="normal", text="▶  Start scan")
+        self.scan_btn.configure(state="normal", text="▶  Start scan", fg_color=ACCENT,
+                                hover_color=ACCENT_HOV, text_color=ON_ACCENT)
         self.threads_label.configure(text="Threads 0 active")
         self.elapsed_label.configure(text=f"Elapsed {elapsed:.1f}s")
         if not stopped:
@@ -1246,7 +1772,9 @@ class App(ctk.CTk):
         if not stopped:
             self.previous[key] = found
 
-        self.last_scan = (target, started, list(self.rows))
+        self.last_scan = {"target": target, "started": started, "elapsed": elapsed,
+                          "ports": compress_ports(ports), "nports": len(ports), "counts": dict(c),
+                          "rows": list(self.rows), "stopped": stopped}
         if not stopped:
             self.save_scan(target, started, elapsed, c, found, ports, self.rows)
 
@@ -1255,7 +1783,7 @@ class App(ctk.CTk):
             self.set_state(self.state_label.cget("text"), self.dot.itemcget(self.dot_id, "fill"),
                            "Nothing to export yet - run a scan first.", FILTER_C)
             return
-        target, started, rows = self.last_scan
+        target, started, rows = (self.last_scan[k] for k in ("target", "started", "rows"))
         safe = re.sub(r"[^0-9A-Za-z.]+", "_", target)
         path = filedialog.asksaveasfilename(
             defaultextension=".csv", filetypes=[("CSV", "*.csv")],
@@ -1268,6 +1796,47 @@ class App(ctk.CTk):
             self.status_label.configure(text=f"Exported {len(rows)} rows to {os.path.basename(path)}",
                                         text_color=OPEN_C)
 
+    def save_report(self):
+        if not self.last_scan:
+            self.set_state(self.state_label.cget("text"), self.dot.itemcget(self.dot_id, "fill"),
+                           "Nothing to report yet - run a scan first.", FILTER_C)
+            return
+        scan = self.last_scan
+        safe = re.sub(r"[^0-9A-Za-z.]+", "_", scan["target"])
+        path = filedialog.asksaveasfilename(
+            title="Save report", defaultextension=".html",
+            filetypes=[("Web page", "*.html"), ("PDF", "*.pdf")],
+            initialfile=f"report-{safe}-{scan['started']:%Y%m%d_%H%M}")
+        if not path:
+            return
+        names = {h: self.device_name(h) for h in {r[0] for r in scan["rows"]} | {scan["target"]}}
+        page = build_report(scan, names)
+        self.status_label.configure(text="Making the report…", text_color=MUTED)
+
+        def work():
+            error = ""
+            try:
+                if path.lower().endswith(".pdf"):
+                    html_to_pdf(page, path)
+                else:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(page)
+            except OSError as e:
+                error = str(e)
+            self.q.put(("report", path, error))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_report(self, path, error):
+        if error:
+            self.status_label.configure(text=f"Report not saved: {error}", text_color=RISK_C)
+            return
+        self.status_label.configure(text=f"Report saved: {os.path.basename(path)}", text_color=OPEN_C)
+        try:
+            os.startfile(path)
+        except OSError:                     # saved fine, there is just no app to show it
+            pass
+
     def interval_ms(self):
         try:
             return max(1, int(float(self.interval_entry.get()))) * 60_000
@@ -1278,6 +1847,255 @@ class App(ctk.CTk):
         if self.auto_var.get():
             self.start_scan(auto=True)   # skipped if a scan is already running
         self.after(self.interval_ms(), self.auto_tick)
+
+    # ------------------------------------------------------- devices page ---
+    def build_devices_page(self, page):
+        actions = self.page_header(page, "Devices", "Devices on the same network as this PC.")
+        self.dev_scan = self.button(actions, "⌕  Scan ports", self.scan_device, "primary", 140)
+        self.dev_scan.pack(side="right")
+        self.dev_rename = self.button(actions, "Rename", self.start_rename, width=100)
+        self.dev_rename.pack(side="right", padx=10)
+        self.dev_btn = self.button(actions, "↻  Refresh", self.refresh_devices, width=130)
+        self.dev_btn.pack(side="right")
+
+        self.dev_alert = ctk.CTkFrame(page, fg_color=AMBER_BG, corner_radius=10, border_width=1,
+                                      border_color=AMBER_BORDER)
+        self.button(self.dev_alert, "I know them", self.accept_devices, width=120, height=32
+                    ).pack(side="right", padx=12, pady=8)
+        self.dev_alert_label = self.text(self.dev_alert, "", FILTER_C, self.f_ui, anchor="w",
+                                         justify="left", wraplength=560)
+        self.dev_alert_label.pack(side="left", fill="x", expand=True, padx=(14, 0), pady=8)
+
+        self.text(page, "Double-click a device to scan its ports. Private MAC = the device hides its "
+                        "real address, as most phones do.\nDevices that are asleep may not appear.",
+                  MUTED, self.f_small, anchor="w", justify="left"
+                  ).pack(side="bottom", fill="x", pady=(10, 0))
+        self.dev_card, bar, self.dev_tree = self.table_card(
+            page, "Connected devices",
+            [("NAME", 185), ("IP ADDRESS", 135), ("INFO", 135), ("MAKER", 175), ("MAC ADDRESS", 190)],
+            "Press Refresh to look for devices.")
+        self.dev_card.pack(fill="both", expand=True)
+        for tag, color in (("NEW", FILTER_C), ("KNOWN", ACCENT_TEXT), ("NAMED", FG), ("PLAIN", MUTED)):
+            self.dev_tree.tag_configure(tag, foreground=color)
+        self.dev_count = self.text(bar, "", MUTED, self.f_mono_s)
+        self.dev_count.pack(side="left", padx=10)
+        self.watch_var = tk.BooleanVar(value=self.watch)
+        ctk.CTkSwitch(bar, text="Alert me about new devices", variable=self.watch_var,
+                      command=self.on_watch, progress_color=ACCENT, button_color=FG,
+                      button_hover_color=KNOB_HOV, fg_color=BORDER_HI, text_color=SOFT,
+                      font=self.f_small).pack(side="right")
+        self.dev_edit = None
+        self.dev_tree.bind("<<TreeviewSelect>>", self.on_device_select)
+        self.dev_tree.bind("<Double-1>", self.on_device_double)
+        self.on_device_select()
+
+    def shown_devices(self):
+        """Last results merged with what the running search has found so far."""
+        out = dict(self.devices)
+        for ip, d in self.dev_next.items():
+            if d.get("mac"):                # a UPnP reply can arrive before the ARP one
+                old = out.get(ip, {})
+                out[ip] = {**old, **d} if old.get("mac") == d["mac"] else dict(d)
+        return out
+
+    def device_name(self, ip):
+        d = self.shown_devices().get(ip, {})
+        return (self.known["names"].get(d.get("mac")) or d.get("upnp") or d.get("mdns")
+                or d.get("dns") or "")
+
+    def seen_devices(self):
+        """Saved record of every device ever seen on the current network."""
+        return self.known["networks"].get(self.dev_key, {})
+
+    def refresh_devices(self, silent=False):
+        """Search the network. silent = background check, only on a network seen before."""
+        if self.finding:
+            return
+        ip = get_private_ip()               # may have changed since the app started
+        net = local_network(ip)
+        if net is None:
+            if not silent:
+                self.devices, self.dev_key = {}, None
+                self.dev_net, self.dev_error = None, "This PC is not connected to a network."
+                self.render_devices()
+            return
+        gateway = default_gateway(ip)
+        if (net, gateway) != (self.dev_net, self.dev_gateway):
+            self.devices, self.dev_key = {}, None       # different network: start clean
+        self.dev_ip, self.dev_net, self.dev_gateway = ip, net, gateway
+        self.dev_next, self.dev_error, self.finding = {}, "", True
+        self.devices_loaded = self.devices_loaded or not silent
+        saved = set(self.known["networks"])
+        self.render_devices()
+
+        def work():
+            key, error = None, ""
+            try:
+                # the router's MAC tells networks apart: most homes share 192.168.1.x
+                key = (gateway and arp_lookup(gateway, ip)) or str(net)
+                if silent and key not in saved:
+                    key = None
+                else:
+                    find_devices(ip, net, lambda dev, info: self.q.put(("device", dev, info)))
+            except Exception as e:          # always report back, or Refresh stays disabled
+                key, error = None, f"Could not search the network: {e}"
+            self.q.put(("devices_done", key, error))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_devices(self, key, error):
+        self.finding, self.dev_error = False, error
+        if key is None:                     # failed, or a silent check on an unknown network
+            self.dev_next = {}
+            if not error and self.page == "Devices":
+                self.refresh_devices()
+            return
+        shown, t = self.shown_devices(), time.monotonic()
+        answered = {ip for ip, d in self.dev_next.items() if d.get("mac")}
+        macs = {self.dev_next[ip]["mac"] for ip in answered}
+        for ip in answered:
+            shown[ip]["seen"] = t
+        self.devices = {ip: d for ip, d in shown.items() if ip in answered or
+                        d["mac"] not in macs and t - d["seen"] < KEEP_MINUTES * 60}
+        self.dev_next, self.dev_key, self.devices_loaded = {}, key, True
+        first_time = key not in self.known["networks"]
+        seen = self.known["networks"].setdefault(key, {})
+        fresh = [ip for ip, d in self.devices.items() if d["mac"] not in seen]
+        now = datetime.datetime.now().isoformat(timespec="seconds")
+        for ip in fresh:
+            # the first search is the starting point; only later arrivals count as new
+            seen[self.devices[ip]["mac"]] = {"first": now, "new": not first_time}
+        if fresh:
+            self.store_known()
+        if fresh and not first_time and self.watch:
+            self.bell()
+            self.set_state(self.state_label.cget("text"), self.dot.itemcget(self.dot_id, "fill"),
+                           f"New on the network: {', '.join(self.device_name(i) or i for i in fresh)}",
+                           FILTER_C)
+            try:                            # flash the taskbar button if another app is in front
+                ctypes.windll.user32.FlashWindow(int(self.wm_frame(), 16), True)
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def store_known(self):
+        if not save_known(self.known):
+            self.status_label.configure(text="Could not save device names next to the app.",
+                                        text_color=FILTER_C)
+
+    def render_devices(self):
+        if self.dev_edit:                   # redrawing would move the row being renamed
+            return
+        rows = sorted(self.shown_devices().items(), key=lambda d: ipaddress.ip_address(d[0]))
+        seen, keep = self.seen_devices(), self.dev_tree.selection()
+        self.tree_clear(self.dev_tree)
+        new = []
+        for i, (ip, d) in enumerate(rows):
+            mac, name = d["mac"], self.device_name(ip)
+            is_new = seen.get(mac, {}).get("new", False)
+            role = ("●  This PC" if ip == self.dev_ip else
+                    "◆  Router" if ip == self.dev_gateway else "")
+            if is_new:
+                new.append(f"{name} ({ip})" if name else ip)
+            self.tree_insert(
+                self.dev_tree,
+                (name or "—", ip, "▲  New" if is_new else role or d.get("model") or "—",
+                 vendor_name(mac) or ("Private MAC" if is_private_mac(mac) else "Unknown"), mac),
+                ("NEW" if is_new else "KNOWN" if role else "NAMED" if name else "PLAIN",), i, iid=ip)
+        self.dev_tree.selection_set([x for x in keep if self.dev_tree.exists(x)])
+        self.dev_tree._empty.configure(
+            text=self.dev_error or ("Searching the network…" if self.finding else
+                                    "No devices found. Press Refresh to try again."))
+        self.sync_empty(self.dev_tree)
+        self.dev_btn.configure(state="disabled" if self.finding else "normal",
+                               text="Searching…" if self.finding else "↻  Refresh")
+        self.dev_count.configure(text=f"{len(rows)} on {self.dev_net}" if self.dev_net else "")
+        if new:
+            more = f" and {len(new) - 4} more" if len(new) > 4 else ""
+            self.dev_alert_label.configure(
+                text=f"▲  {len(new)} new on this network: {', '.join(new[:4])}{more}")
+            self.dev_alert.pack(fill="x", pady=(0, 14), before=self.dev_card)
+        else:
+            self.dev_alert.pack_forget()
+        glyph = dict(PAGES)["Devices"]
+        self.nav["Devices"].configure(
+            text=f"{glyph}    Devices" + (f"   ▲ {len(new)} new" if new else ""))
+        self.on_device_select()
+
+    def on_device_select(self, _e=None):
+        state = "normal" if self.dev_tree.selection() else "disabled"
+        self.dev_scan.configure(state=state)
+        self.dev_rename.configure(state=state)
+
+    def on_device_double(self, e):
+        if self.dev_tree.identify_row(e.y):     # ignore headings and empty space
+            self.scan_device()
+
+    def scan_device(self):
+        sel = self.dev_tree.selection()
+        if not sel:
+            return
+        if self.scanning:
+            self.status_label.configure(text="Stop the running scan first.", text_color=FILTER_C)
+            return
+        self.ip_entry.delete(0, "end")
+        self.ip_entry.insert(0, sel[0])
+        self.show_page("Scan")
+        self.start_scan()
+
+    def accept_devices(self):
+        for d in self.seen_devices().values():
+            d["new"] = False
+        self.store_known()
+        self.render_devices()
+
+    def on_watch(self):
+        self.watch = self.watch_var.get()
+        self.save_ui_settings()
+
+    def watch_tick(self):
+        if self.watch and not self.scanning:
+            self.refresh_devices(silent=True)
+        self.after(WATCH_MINUTES * 60_000, self.watch_tick)
+
+    def start_rename(self):
+        """Edit the name in place, on top of its table cell."""
+        sel = self.dev_tree.selection()
+        if not sel or self.dev_edit:
+            return
+        ip = sel[0]
+        self.dev_tree.see(ip)
+        box = self.dev_tree.bbox(ip, "NAME")
+        if not box:
+            return
+        e = tk.Entry(self.dev_tree, bg=INPUT, fg=FG, insertbackground=FG, relief="flat",
+                     highlightthickness=2, highlightcolor=ACCENT, highlightbackground=ACCENT,
+                     font=(self.fam_ui, -15))
+        e.insert(0, self.device_name(ip))
+        e.select_range(0, "end")
+        e.place(x=box[0], y=box[1], width=box[2], height=box[3])
+        self.dev_edit = (e, self.shown_devices()[ip]["mac"])
+        e.bind("<Return>", lambda _e: self.end_rename(True))
+        e.bind("<Escape>", lambda _e: self.end_rename(False))
+        e.bind("<FocusOut>", lambda _e: self.end_rename(True))
+        e.focus_set()
+
+    def end_rename(self, save):
+        if self.dev_edit:
+            (e, mac), self.dev_edit = self.dev_edit, None
+            name, before = clean_name(e.get()), self.known["names"].get(mac, "")
+            e.destroy()
+            detected = next((d.get("upnp") or d.get("mdns") or d.get("dns") or ""
+                             for d in self.shown_devices().values() if d["mac"] == mac), "")
+            if save and name != (before or detected):
+                if name:
+                    self.known["names"][mac] = name
+                    if mac in self.seen_devices():      # naming a device means you know it
+                        self.seen_devices()[mac]["new"] = False
+                else:                                   # cleared: back to the detected name
+                    self.known["names"].pop(mac, None)
+                self.store_known()
+            self.render_devices()
+        return "break"                      # keep Enter / Esc from reaching the window
 
     # ----------------------------------------------------- listening page ---
     def build_listening_page(self, page):
@@ -1523,9 +2341,10 @@ class App(ctk.CTk):
         if mode == "Custom":
             self.custom_entry.delete(0, "end")
             self.custom_entry.insert(0, spec)
-        self.update_cmd()
         started = datetime.datetime.fromisoformat(e["started"])
-        self.last_scan = (e["target"], started, list(self.rows))
+        self.last_scan = {"target": e["target"], "started": started, "elapsed": e["elapsed"],
+                          "ports": e.get("ports"), "nports": e.get("nports"),
+                          "counts": dict(e["counts"]), "rows": list(self.rows)}
         self.show_page("Scan")
         self.set_state("LOADED", ACCENT, f"Loaded scan #{e['num']} from "
                        f"{e['started'].replace('T', ' ')} - {len(self.rows)} rows", SOFT)
