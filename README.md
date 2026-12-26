@@ -5,7 +5,7 @@
 
 Exposed ports are one of the most common entry points for attackers. PortSkanner helps identify them early so they can be reviewed and closed before they are exploited.
 
-![PortSkanner Scan view with example results](screenshots/scan.png)
+![PortSkanner Scan view with example results](screenshots/scan-v3.3.png)
 
 ---
 
